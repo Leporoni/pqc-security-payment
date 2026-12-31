@@ -14,8 +14,8 @@ The project is designed for both learning modern Rust and serving as a clean arc
 - **Authenticated REST API:** JWT access tokens with short expiry, rotating refresh tokens, public key discovery (JWKS), and scope/RBAC enforcement on protected routes.
 - **HSM-backed key custody:** private keys are intended to be **non-exportable** inside the HSM; signing and decapsulation happen at the hardware boundary, with the application storing only key handles/references.
 - **Secure defaults:** secret key material is never returned unless explicitly requested in a development context, never written to logs, and encrypted at rest before HSM integration.
-- **Multi-HSM architecture:** the broker routes operations to the configured vendor backend. **Thales payShield 10K** is the primary target; **Thales Luna HSM** is prepared as an additional backend with distinct command mappings.
-- **Development without hardware:** a local payShield 10K-compatible simulator implements the host-command protocol so the full stack can be exercised in CI and on developer machines.
+- **Multi-HSM architecture:** the broker routes operations to the configured vendor backend. **Thales Luna HSM (firmware 7.9+ / 8) via PKCS#11 / Cryptoki** is the primary PQC backend, with native ML-KEM and ML-DSA support; **Thales payShield** is the backend for classic payment cryptography (PIN, MAC, 3DES/AES), with payShield 11K PQC to follow once its command contract is publicly documented.
+- **Development without hardware:** a local **SoftHSMv2 + OpenSSL 3.5** PKCS#11 module provides real ML-KEM and ML-DSA operations in software, so the full stack can be exercised with the same Cryptoki contract used against Luna.
 
 ---
 
@@ -33,8 +33,8 @@ Client
 │ payment-service     Payment validation rules             │
 ├──────────────────────────────────────────────────────────┤
 │ pqc-broker          Sole HSM protocol/command adapter    │
-│   ├── backend       Vendor selection (payshield | luna) │
-│   ├── transport     TCP / in-process simulated transport │
+│   ├── backend       Vendor selection (luna | payshield) │
+│   ├── transport     PKCS#11 (Cryptoki) / TCP payShield   │
 │   └── commands      <vendor>/<domain> command mappings   │
 ├──────────────────────────────────────────────────────────┤
 │ common              Shared config, errors, telemetry     │
@@ -42,11 +42,12 @@ Client
           │                              │
           ▼                              ▼
    PostgreSQL                   pqc-broker → HSM
- (keys, metadata,          (Thales payShield 10K / Luna,
-  refresh tokens)           or hsm-simulator in dev)
+ (keys, metadata,         (Thales Luna 7.9+/8 via PKCS#11;
+  refresh tokens)          SoftHSMv2 in dev; payShield for
+                           classic payment operations)
 ```
 
-A Cargo workspace splits responsibilities into focused crates. Business modules never assemble HSM commands — they call typed, high-level operations on `pqc-broker`, which translates requests into the wire protocol of the selected HSM (for example, payShield `M0` request → `M1` response) and maps responses back into domain results.
+A Cargo workspace splits responsibilities into focused crates. Business modules never assemble HSM commands — they call typed, high-level operations on `pqc-broker`, which translates requests into the protocol of the selected HSM (for example, PKCS#11 `C_GenerateKeyPair` with `CKM_ML_KEM_KEY_PAIR_GEN` and `CKP_ML_KEM_768`, returning only a key handle and `CKA_PUBLIC_KEY_INFO`) and maps responses back into domain results.
 
 ---
 
@@ -58,8 +59,8 @@ A Cargo workspace splits responsibilities into focused crates. Business modules 
 | `common` | Shared configuration, error types, and telemetry setup |
 | `pqc-auth` | Authentication and authorization: JWT signing/verification, refresh tokens, scopes |
 | `pqc-keymanager` | ML-KEM and ML-DSA key generation, validation, and persistence |
-| `pqc-broker` | Exclusive HSM integration layer, organized by vendor and domain (`commands/payshield/keymanager`, `commands/luna/keymanager`) |
-| `hsm-simulator` | Local emulator of the Thales payShield 10K host-command protocol |
+| `pqc-broker` | Exclusive HSM integration layer, organized by vendor and domain (`commands/luna/keymanager` for PQC, `commands/payshield/keymanager` for classic keys) |
+| `hsm-simulator` | Local PKCS#11 development harness backed by SoftHSMv2 + OpenSSL 3.5 (ML-KEM/ML-DSA in software) |
 | `payment-service` | Secure payment validation workflows using PQC keys and HSM operations |
 
 ---
@@ -69,9 +70,9 @@ A Cargo workspace splits responsibilities into focused crates. Business modules 
 | Area | Approach |
 | --- | --- |
 | Key export | `export_secret=false` by default; public key and metadata only. Secret export is an explicit development opt-in. |
-| Key custody | With HSM enabled, private keys are non-exportable; the database stores only public keys, metadata, and HSM handles. |
+| Key custody | With HSM enabled, private keys are non-exportable (`CKA_PRIVATE`, `CKA_SENSITIVE`, `CKA_EXTRACTABLE=false`); the database stores only public keys, metadata, and HSM handles. |
 | Encryption at rest | Before HSM integration, secret material is wrapped with an application KEK supplied via environment/secret manager; never stored in plaintext. |
-| Logging | Key material, PIN blocks, and clear data are never logged; `tracing` records only safe metadata (command codes, error codes, correlation headers). |
+| Logging | Key material, PIN blocks, and clear data are never logged; `tracing` records only safe metadata (mechanisms, key handles, error codes). |
 | API access | Short-lived JWT access tokens, rotating/revocable refresh tokens stored hashed, scope-based authorization, rate limiting on token endpoints, TLS outside local development. |
 | Transport | HTTPS/TLS for clients; broker transport isolated and configurable per HSM vendor. |
 
@@ -82,10 +83,11 @@ A Cargo workspace splits responsibilities into focused crates. Business modules 
 - **Language:** Rust (stable, Edition 2024) — memory safety with zero-cost abstractions
 - **Async runtime & HTTP:** Tokio, Axum, Tower
 - **PQC:** RustCrypto `ml-kem` (FIPS 203) and `ml-dsa` (FIPS 204), CSPRNG via `OsRng`
-- **Auth:** JWT (`jsonwebtoken` / `jwt-simple`), Argon2 for password hashing
+- **Auth:** JWT (`jsonwebtoken`), Argon2 for password hashing
 - **Persistence:** PostgreSQL with async SQLx and versioned migrations
+- **HSM interface:** PKCS#11 / Cryptoki (Luna Client 10.9+ in production, SoftHSMv2 + OpenSSL 3.5 in development)
 - **Observability:** `tracing` / `tracing-subscriber`, OpenAPI via `utoipa`
-- **Packaging:** multi-stage Docker builds and Docker Compose (API, PostgreSQL, HSM simulator)
+- **Packaging:** multi-stage Docker builds and Docker Compose (API, PostgreSQL, SoftHSMv2 dev harness)
 
 ---
 
@@ -95,11 +97,19 @@ A Cargo workspace splits responsibilities into focused crates. Business modules 
 
 - Rust toolchain pinned by `rust-toolchain.toml` (install via [rustup](https://rustup.rs/))
 - PostgreSQL (local or via Docker Compose) for persistence-enabled workflows
+- SoftHSMv2 built with OpenSSL 3.5 (`--enable-mlkem --enable-mldsa`) for local HSM-backed development
 
 ### Run locally
 
+Secure by default: with `AUTH_DEV_MODE=false`, `AUTH_SIGNING_KEY_PKCS8_BASE64` must be provided (base64 of a PKCS#8 DER Ed25519 key, e.g. `openssl genpkey -algorithm ED25519 -outform DER | base64 -w0`). For local learning, opt in explicitly to ephemeral dev credentials:
+
 ```bash
+RUST_LOG=info,tower_http=warn \
+AUTH_DEV_MODE=true \
+AUTH_DEV_CLIENT_ID=dev-client \
+AUTH_DEV_CLIENT_SECRET=local-dev-secret-123 \
 cargo run -p api
+
 curl http://127.0.0.1:8080/health
 # {"status":"ok","service":"pqc-security-payment"}
 ```
@@ -113,9 +123,13 @@ Configuration is environment-driven (see `.env.example`):
 | `API_HOST` | HTTP bind host | `127.0.0.1` |
 | `API_PORT` | HTTP bind port | `8080` |
 | `RUST_LOG` | Tracing filter | `info` |
+| `AUTH_DEV_MODE` | Enable ephemeral signing key and in-memory dev client credentials (local development only) | `false` |
+| `AUTH_SIGNING_KEY_PKCS8_BASE64` | Base64 PKCS#8 DER Ed25519 signing key; required when `AUTH_DEV_MODE=false` | — |
 | `DATABASE_URL` | PostgreSQL connection string | — |
-| `HSM_VENDOR` | HSM backend (`payshield`, `luna`) | `payshield` |
-| `HSM_HOST` / `HSM_PORT` | HSM endpoint | `127.0.0.1:1500` |
+| `HSM_VENDOR` | HSM backend (`luna`, `payshield`) | `luna` |
+| `PKCS11_MODULE_PATH` | PKCS#11 module (`libsofthsm2.so` in dev, Luna Client in production) | — |
+| `PKCS11_SLOT_LABEL` | Token/partition label | — |
+| `PKCS11_USER_PIN` | PKCS#11 user PIN (local development) | — |
 
 ### Quality checks
 
