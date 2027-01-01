@@ -15,6 +15,7 @@ mod error;
 mod keys;
 mod middleware;
 mod password;
+mod postgres;
 mod store;
 mod token;
 
@@ -25,6 +26,7 @@ pub use error::AuthError;
 pub use keys::SigningKey;
 pub use middleware::{Authenticated, authenticate_request, enforce_scope};
 pub use password::{hash_password, verify_password};
+pub use postgres::{PostgresClientStore, PostgresRefreshStore};
 pub use store::{
     AuthFuture, ClientIdentity, ClientStore, DevClientStore, InMemoryRefreshStore, NoClientStore,
     RefreshEntry, RefreshTokenStore,

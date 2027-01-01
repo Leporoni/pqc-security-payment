@@ -108,11 +108,24 @@ RUST_LOG=info,tower_http=warn \
 AUTH_DEV_MODE=true \
 AUTH_DEV_CLIENT_ID=dev-client \
 AUTH_DEV_CLIENT_SECRET=local-dev-secret-123 \
+PQC_KEK_BASE64="$(openssl rand -base64 32)" \
 cargo run -p api
 
 curl http://127.0.0.1:8080/health
 # {"status":"ok","service":"pqc-security-payment"}
+
+TOKEN=$(curl -fsS -X POST http://127.0.0.1:8080/v1/auth/token \
+  -H 'content-type: application/json' \
+  -d '{"grant_type":"client_credentials","client_id":"dev-client","client_secret":"local-dev-secret-123"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+
+curl -fsS -X POST http://127.0.0.1:8080/v1/keys/ml-kem \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"parameter_set":"ML-KEM-768","export_secret":false}'
 ```
+
+With `DATABASE_URL` set, apply `migrations/0001_init.sql` before starting the API to persist clients, refresh tokens, and key metadata in PostgreSQL.
 
 ### Configuration
 
@@ -126,6 +139,8 @@ Configuration is environment-driven (see `.env.example`):
 | `AUTH_DEV_MODE` | Enable ephemeral signing key and in-memory dev client credentials (local development only) | `false` |
 | `AUTH_SIGNING_KEY_PKCS8_BASE64` | Base64 PKCS#8 DER Ed25519 signing key; required when `AUTH_DEV_MODE=false` | — |
 | `DATABASE_URL` | PostgreSQL connection string | — |
+| `PQC_KEK_BASE64` | Base64 of a 32-byte AES-256 KEK wrapping secret key seeds at rest | — |
+| `PQC_ALLOW_SECRET_EXPORT` | Dev-only opt-in allowing `export_secret=true` (requires `PQC_KEK_BASE64`) | `false` |
 | `HSM_VENDOR` | HSM backend (`luna`, `payshield`) | `luna` |
 | `PKCS11_MODULE_PATH` | PKCS#11 module (`libsofthsm2.so` in dev, Luna Client in production) | — |
 | `PKCS11_SLOT_LABEL` | Token/partition label | — |

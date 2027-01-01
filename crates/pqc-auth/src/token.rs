@@ -106,24 +106,40 @@ impl AuthService {
         }
     }
 
-    /// Builds the service from environment configuration.
+    /// Builds the service from environment configuration with in-memory dev stores.
     ///
     /// With `AUTH_DEV_MODE=true`: ephemeral signing key + dev client credentials.
     /// Without dev mode: `AUTH_SIGNING_KEY_PKCS8_BASE64` is required, and token
     /// issuance stays disabled (`503`) until a persistent `ClientStore` is wired.
     pub fn from_env() -> Result<Self, AuthError> {
+        let (clients, refresh_tokens): (Arc<dyn ClientStore>, Arc<dyn RefreshTokenStore>) =
+            if AuthConfig::from_env()?.dev_mode {
+                (
+                    Arc::new(DevClientStore::from_env()?),
+                    Arc::new(InMemoryRefreshStore::new()),
+                )
+            } else {
+                (
+                    Arc::new(NoClientStore),
+                    Arc::new(InMemoryRefreshStore::new()),
+                )
+            };
+        Self::from_env_with_stores(clients, refresh_tokens)
+    }
+
+    /// Builds the service from environment configuration with explicit stores,
+    /// allowing PostgreSQL-backed credentials and refresh tokens.
+    pub fn from_env_with_stores(
+        clients: Arc<dyn ClientStore>,
+        refresh_tokens: Arc<dyn RefreshTokenStore>,
+    ) -> Result<Self, AuthError> {
         let config = AuthConfig::from_env()?;
         let signing_key = SigningKey::from_env(&config)?;
-        let clients: Arc<dyn ClientStore> = if config.dev_mode {
-            Arc::new(DevClientStore::from_env()?)
-        } else {
-            Arc::new(NoClientStore)
-        };
         Ok(Self {
             config,
             signing_key: Arc::new(signing_key),
             clients,
-            refresh_tokens: Arc::new(InMemoryRefreshStore::new()),
+            refresh_tokens,
         })
     }
 

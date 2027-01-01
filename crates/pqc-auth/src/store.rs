@@ -1,7 +1,7 @@
 //! Storage contracts for client credentials and refresh tokens.
 //!
-//! Fase 1 ships in-memory implementations. Fase 2 replaces them with
-//! PostgreSQL-backed implementations without changing `AuthService`.
+//! In-memory implementations for local development and tests. `postgres.rs`
+//! provides PostgreSQL-backed implementations behind the same traits.
 
 use std::{
     collections::HashMap,
@@ -158,7 +158,7 @@ impl ClientStore for DevClientStore {
 }
 
 /// Placeholder client store used when dev mode is disabled and no persistent
-/// credential store is wired yet (Fase 2 will provide the Postgres-backed store).
+/// credential store is configured.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoClientStore;
 
@@ -172,7 +172,7 @@ impl ClientStore for NoClientStore {
     }
 }
 
-/// In-memory refresh-token store for Fase 1 (to be replaced by Postgres in Fase 2).
+/// In-memory refresh-token store for local development and tests.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryRefreshStore {
     entries: Arc<RwLock<HashMap<String, RefreshEntry>>>,

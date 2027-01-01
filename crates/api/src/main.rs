@@ -2,23 +2,31 @@
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Path, Query, State},
     middleware,
     routing::{get, post},
 };
 use common::{AppError, AppResult, Config};
 use pqc_auth::{
-    AuthError, AuthService, Authenticated, JwkSet, RefreshRequest, TokenRequest, TokenResponse,
+    AuthConfig, AuthError, AuthService, Authenticated, ClientStore, DevClientStore, JwkSet,
+    PostgresClientStore, PostgresRefreshStore, RefreshRequest, TokenRequest, TokenResponse,
     authenticate_request, enforce_scope,
 };
+use pqc_keymanager::{
+    Algorithm, AlgorithmInfo, GenerateKeyRequest, KeyListResponse, KeyManagerError,
+    KeyManagerService, KeyResponse, ListKeysQuery,
+};
 use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgPool;
 use std::sync::Arc;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use uuid::Uuid;
 
 #[derive(Clone)]
 struct AppState {
     auth: Arc<AuthService>,
+    keys: Arc<KeyManagerService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +40,12 @@ struct MeResponse {
     sub: String,
     client_id: String,
     scope: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct KeyQuery {
+    #[serde(default)]
+    export_secret: Option<bool>,
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -69,13 +83,48 @@ async fn me(Authenticated(claims): Authenticated) -> Json<MeResponse> {
     })
 }
 
+async fn algorithms(State(state): State<AppState>) -> Json<Vec<AlgorithmInfo>> {
+    Json(state.keys.algorithms())
+}
+
+async fn generate_key(
+    State(state): State<AppState>,
+    algorithm: Algorithm,
+    Json(request): Json<GenerateKeyRequest>,
+) -> Result<Json<KeyResponse>, KeyManagerError> {
+    let response = state.keys.generate(algorithm, &request).await?;
+    Ok(Json(response))
+}
+
+async fn get_key(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<KeyQuery>,
+) -> Result<Json<KeyResponse>, KeyManagerError> {
+    let id = Uuid::parse_str(&id).map_err(|_| KeyManagerError::InvalidKeyId(id.clone()))?;
+    let response = state
+        .keys
+        .get(id, query.export_secret.unwrap_or(false))
+        .await?;
+    Ok(Json(response))
+}
+
+async fn list_keys(
+    State(state): State<AppState>,
+    Query(query): Query<ListKeysQuery>,
+) -> Result<Json<KeyListResponse>, KeyManagerError> {
+    let response = state.keys.list(&query).await?;
+    Ok(Json(response))
+}
+
 fn router(state: AppState) -> Router {
     let auth = Arc::clone(&state.auth);
     let public = Router::new()
         .route("/health", get(health))
         .route("/v1/auth/token", post(token))
         .route("/v1/auth/refresh", post(refresh))
-        .route("/v1/auth/jwks", get(jwks));
+        .route("/v1/auth/jwks", get(jwks))
+        .route("/v1/algorithms", get(algorithms));
 
     let protected = Router::new()
         .route(
@@ -85,6 +134,26 @@ fn router(state: AppState) -> Router {
                 enforce_scope,
             )),
         )
+        .route(
+            "/v1/keys/ml-kem",
+            post(|state, body| generate_key(state, Algorithm::MlKem, body)).layer(
+                middleware::from_fn_with_state("keys:generate", enforce_scope),
+            ),
+        )
+        .route(
+            "/v1/keys/ml-dsa",
+            post(|state, body| generate_key(state, Algorithm::MlDsa, body)).layer(
+                middleware::from_fn_with_state("keys:generate", enforce_scope),
+            ),
+        )
+        .route(
+            "/v1/keys",
+            get(list_keys).layer(middleware::from_fn_with_state("keys:read", enforce_scope)),
+        )
+        .route(
+            "/v1/keys/{id}",
+            get(get_key).layer(middleware::from_fn_with_state("keys:read", enforce_scope)),
+        )
         .layer(middleware::from_fn_with_state(auth, authenticate_request));
 
     Router::new()
@@ -92,6 +161,36 @@ fn router(state: AppState) -> Router {
         .merge(protected)
         .with_state(state)
         .layer(TraceLayer::new_for_http())
+}
+
+fn database_pool() -> AppResult<Option<PgPool>> {
+    match std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(url) => {
+            let pool = PgPool::connect_lazy(&url)
+                .map_err(|err| AppError::Config(format!("invalid DATABASE_URL: {err}")))?;
+            tracing::info!("using PostgreSQL persistence");
+            Ok(Some(pool))
+        }
+        None => Ok(None),
+    }
+}
+
+fn build_auth(pool: Option<PgPool>) -> AppResult<Arc<AuthService>> {
+    let auth = match pool {
+        Some(pool) => {
+            let clients: Arc<dyn ClientStore> = if AuthConfig::from_env()?.dev_mode {
+                Arc::new(DevClientStore::from_env()?)
+            } else {
+                Arc::new(PostgresClientStore::new(pool.clone()))
+            };
+            AuthService::from_env_with_stores(clients, Arc::new(PostgresRefreshStore::new(pool)))?
+        }
+        None => AuthService::from_env()?,
+    };
+    Ok(Arc::new(auth))
 }
 
 #[tokio::main]
@@ -105,8 +204,10 @@ async fn main() -> AppResult<()> {
         .init();
 
     let config = Config::from_env()?;
-    let auth = Arc::new(AuthService::from_env()?);
-    let state = AppState { auth };
+    let pool = database_pool()?;
+    let auth = build_auth(pool.clone())?;
+    let keys = Arc::new(KeyManagerService::from_env_with_pool(pool)?);
+    let state = AppState { auth, keys };
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr())
         .await
@@ -155,14 +256,14 @@ mod tests {
     use axum::{
         body::Body,
         http::{
-            Request, StatusCode,
+            Method, Request, StatusCode,
             header::{AUTHORIZATION, WWW_AUTHENTICATE},
         },
     };
     use pqc_auth::{
-        AlgorithmParameters, AuthConfig, DevClientStore, InMemoryRefreshStore, KeyAlgorithm,
-        SigningKey,
+        AlgorithmParameters, AuthConfig, InMemoryRefreshStore, KeyAlgorithm, SigningKey,
     };
+    use pqc_keymanager::{InMemoryKeyStore, SecretProtector};
     use tower::ServiceExt;
 
     fn test_state(scopes: Vec<&str>) -> AppState {
@@ -178,6 +279,11 @@ mod tests {
                 .unwrap(),
                 InMemoryRefreshStore::new(),
             )),
+            keys: Arc::new(KeyManagerService::new(
+                InMemoryKeyStore::new(),
+                Some(SecretProtector::new(&[5u8; 32])),
+                false,
+            )),
         }
     }
 
@@ -189,11 +295,7 @@ mod tests {
         })
     }
 
-    fn json_request(
-        method: axum::http::Method,
-        uri: &str,
-        body: serde_json::Value,
-    ) -> Request<Body> {
+    fn json_request(method: Method, uri: &str, body: serde_json::Value) -> Request<Body> {
         Request::builder()
             .method(method)
             .uri(uri)
@@ -202,10 +304,19 @@ mod tests {
             .unwrap()
     }
 
+    fn bearer_request(method: Method, uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
     async fn obtain_tokens(state: &AppState) -> TokenResponse {
         let response = router(state.clone())
             .oneshot(json_request(
-                axum::http::Method::POST,
+                Method::POST,
                 "/v1/auth/token",
                 token_payload("dev-secret-value"),
             ))
@@ -216,6 +327,31 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn post_key(
+        state: &AppState,
+        uri: &str,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
     }
 
     #[tokio::test]
@@ -263,7 +399,7 @@ mod tests {
     async fn token_endpoint_rejects_bad_credentials_with_www_authenticate() {
         let response = router(test_state(vec!["profile:read"]))
             .oneshot(json_request(
-                axum::http::Method::POST,
+                Method::POST,
                 "/v1/auth/token",
                 token_payload("wrong-secret"),
             ))
@@ -324,13 +460,11 @@ mod tests {
 
         let tokens = obtain_tokens(&state).await;
         let response = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/auth/me")
-                    .header(AUTHORIZATION, format!("Bearer {}", tokens.access_token))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/auth/me",
+                &tokens.access_token,
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -344,16 +478,11 @@ mod tests {
         let restricted = test_state(vec!["keys:read"]);
         let restricted_tokens = obtain_tokens(&restricted).await;
         let response = router(restricted)
-            .oneshot(
-                Request::builder()
-                    .uri("/v1/auth/me")
-                    .header(
-                        AUTHORIZATION,
-                        format!("Bearer {}", restricted_tokens.access_token),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/auth/me",
+                &restricted_tokens.access_token,
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -365,7 +494,7 @@ mod tests {
         let first = obtain_tokens(&state).await;
         let response = router(state.clone())
             .oneshot(json_request(
-                axum::http::Method::POST,
+                Method::POST,
                 "/v1/auth/refresh",
                 serde_json::json!({ "refresh_token": first.refresh_token }),
             ))
@@ -380,7 +509,7 @@ mod tests {
 
         let replay = router(state)
             .oneshot(json_request(
-                axum::http::Method::POST,
+                Method::POST,
                 "/v1/auth/refresh",
                 serde_json::json!({ "refresh_token": first.refresh_token }),
             ))
@@ -395,13 +524,151 @@ mod tests {
         let mut tokens = obtain_tokens(&state).await;
         tokens.access_token.push('x');
         let response = router(state)
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/auth/me",
+                &tokens.access_token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn algorithms_endpoint_is_public() {
+        let response = router(test_state(vec![]))
             .oneshot(
                 Request::builder()
-                    .uri("/v1/auth/me")
-                    .header(AUTHORIZATION, format!("Bearer {}", tokens.access_token))
+                    .uri("/v1/algorithms")
                     .body(Body::empty())
                     .unwrap(),
             )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let algorithms: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let algorithms = algorithms.as_array().unwrap();
+        assert_eq!(algorithms.len(), 2);
+        assert_eq!(algorithms[0]["default"], "ML-KEM-768");
+        assert_eq!(algorithms[1]["default"], "ML-DSA-65");
+    }
+
+    #[tokio::test]
+    async fn key_generation_requires_scope_and_hides_secrets_by_default() {
+        let state = test_state(vec!["keys:read", "keys:generate"]);
+        let tokens = obtain_tokens(&state).await;
+
+        let response = router(state.clone())
+            .oneshot(json_request(
+                Method::POST,
+                "/v1/keys/ml-kem",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let (status, created) = post_key(
+            &state,
+            "/v1/keys/ml-kem",
+            &tokens.access_token,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["algorithm"], "ml-kem");
+        assert_eq!(created["parameter_set"], "ML-KEM-768");
+        assert!(created.get("secret_base64").is_none());
+
+        // Secret export must be rejected when server-side dev opt-in is disabled.
+        let (status, error) = post_key(
+            &state,
+            "/v1/keys/ml-dsa",
+            &tokens.access_token,
+            serde_json::json!({ "export_secret": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error["error"], "secret_export_disabled");
+
+        let id = created["id"].as_str().unwrap();
+        let response = router(state.clone())
+            .oneshot(bearer_request(
+                Method::GET,
+                &format!("/v1/keys/{id}"),
+                &tokens.access_token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let fetched: KeyResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(fetched.id, id);
+        assert!(fetched.secret_base64.is_none());
+
+        let response = router(state.clone())
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/keys?limit=10&offset=0",
+                &tokens.access_token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list: KeyListResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].id, id);
+    }
+
+    #[tokio::test]
+    async fn key_routes_enforce_scopes_and_validate_inputs() {
+        let state = test_state(vec!["keys:read"]);
+        let tokens = obtain_tokens(&state).await;
+
+        let (status, _) = post_key(
+            &state,
+            "/v1/keys/ml-kem",
+            &tokens.access_token,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let response = router(state.clone())
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/keys/not-a-uuid",
+                &tokens.access_token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = router(state.clone())
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/keys?limit=101",
+                &tokens.access_token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = router(state)
+            .oneshot(bearer_request(
+                Method::GET,
+                "/v1/keys/unknown-export?export_secret=maybe",
+                "unused",
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
