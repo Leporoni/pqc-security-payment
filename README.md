@@ -60,7 +60,7 @@ A Cargo workspace splits responsibilities into focused crates. Business modules 
 | `pqc-auth` | Authentication and authorization: JWT signing/verification, refresh tokens, scopes |
 | `pqc-keymanager` | ML-KEM and ML-DSA key generation, validation, and persistence |
 | `pqc-broker` | Exclusive HSM integration layer, organized by vendor and domain (`commands/luna/keymanager` for PQC, `commands/payshield/keymanager` for classic keys) |
-| `hsm-simulator` | Local PKCS#11 development harness backed by SoftHSMv2 + OpenSSL 3.5 (ML-KEM/ML-DSA in software) |
+| `pkcs11-dev-harness` | Local PKCS#11 development harness backed by SoftHSMv2 + OpenSSL 3.5 (ML-KEM/ML-DSA in software) |
 | `payment-service` | Secure payment validation workflows using PQC keys and HSM operations |
 
 ---
@@ -145,6 +145,30 @@ Configuration is environment-driven (see `.env.example`):
 | `PKCS11_MODULE_PATH` | PKCS#11 module (`libsofthsm2.so` in dev, Luna Client in production) | — |
 | `PKCS11_SLOT_LABEL` | Token/partition label | — |
 | `PKCS11_USER_PIN` | PKCS#11 user PIN (local development) | — |
+| `PKCS11_SO_PIN` | Security-officer PIN used only by `scripts/init-softhsm2.sh` | — |
+
+### Local PKCS#11 harness
+
+With SoftHSMv2 built against OpenSSL 3.5 (`--with-crypto-backend=openssl-v3 --enable-mlkem --enable-mldsa`), initialize a local token and run the real PKCS#11 smoke test:
+
+```bash
+# Point PQC_DEV_PREFIX to where OpenSSL 3.5 and SoftHSMv2 were installed.
+PQC_DEV_PREFIX=/path/to/pqc-dev-prefix
+
+export LD_LIBRARY_PATH="$PQC_DEV_PREFIX/lib64"
+export SOFTHSM2_UTIL="$PQC_DEV_PREFIX/bin/softhsm2-util"
+# Required in every terminal loading libsofthsm2.so:
+export SOFTHSM2_CONF="${XDG_STATE_HOME:-$HOME/.local/state}/pqc-security-payment/softhsm2.conf"
+export PKCS11_MODULE_PATH="$PQC_DEV_PREFIX/lib64/softhsm/libsofthsm2.so"
+export PKCS11_SLOT_LABEL=pqc-dev
+export PKCS11_USER_PIN='local-dev-pin-123'
+export PKCS11_SO_PIN='local-dev-so-pin-123'
+
+./scripts/init-softhsm2.sh
+cargo run -p pkcs11-dev-harness --bin pkcs11-smoke -- --operations
+```
+
+The harness generates ML-KEM-768 and ML-DSA-65 keys with non-exportable private templates, checks the SPKI OIDs and key attributes, and exercises encapsulate/decapsulate and sign/verify — logging only mechanisms, handles, and PKCS#11 status codes.
 
 ### Quality checks
 

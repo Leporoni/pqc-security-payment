@@ -6,7 +6,7 @@ members = [
     "crates/pqc-auth",
     "crates/pqc-keymanager",
     "crates/pqc-broker",
-    "crates/hsm-simulator",
+    "crates/pkcs11-dev-harness",
     "crates/payment-service",
 ]
 
@@ -56,3 +56,6 @@ hex = "0.4.3"
 
 # Persistence (Fase 2)
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "uuid"] }
+
+# PKCS#11 / Cryptoki (Fase 3)
+cryptoki = "0.12.1"
